@@ -141,14 +141,17 @@ fn process_transaction(
     }
 }
 
-fn read_transactions(path: &str) -> Result<Vec<Transaction>, Box<dyn std::error::Error>> {
-    event!(Level::INFO, path, "reading transactions from CSV");
+fn process_csv(path: &str) -> Result<Accounts, Box<dyn std::error::Error>> {
+    event!(Level::INFO, path, "processing transactions from CSV");
 
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
         .from_path(path)?;
 
-    let mut transactions = Vec::new();
+    let mut accounts: Accounts = Accounts::new();
+    let mut transactions: Transactions = Transactions::new();
+    let mut disputed: Disputed = Disputed::new();
+
     for (i, result) in reader.deserialize::<Transaction>().enumerate() {
         match result {
             Ok(tx) => {
@@ -160,7 +163,7 @@ fn read_transactions(path: &str) -> Result<Vec<Transaction>, Box<dyn std::error:
                     %tx.amount,
                     "parsed transaction"
                 );
-                transactions.push(tx);
+                process_transaction(&mut accounts, &mut transactions, &mut disputed, &tx);
             }
             Err(err) => {
                 event!(Level::WARN, row = i + 1, %err, "skipping invalid row");
@@ -168,12 +171,8 @@ fn read_transactions(path: &str) -> Result<Vec<Transaction>, Box<dyn std::error:
         }
     }
 
-    event!(
-        Level::INFO,
-        count = transactions.len(),
-        "finished reading transactions"
-    );
-    Ok(transactions)
+    event!(Level::INFO, count = accounts.len(), "finished processing");
+    Ok(accounts)
 }
 
 fn write_accounts(accounts: &Accounts) -> Result<(), Box<dyn std::error::Error>> {
@@ -218,17 +217,10 @@ fn main() {
 
     event!(Level::INFO, path = %csv_path, "starting transactions processor");
 
-    let transactions = read_transactions(&csv_path).unwrap_or_else(|e| {
-        event!(Level::ERROR, path = %csv_path, %e, "failed to read transactions");
+    let accounts = process_csv(&csv_path).unwrap_or_else(|e| {
+        event!(Level::ERROR, path = %csv_path, %e, "failed to process transactions");
         process::exit(1);
     });
-
-    let mut accounts: Accounts = Accounts::new();
-    let mut tx_map: Transactions = Transactions::new();
-    let mut disputed: Disputed = Disputed::new();
-    for tx in &transactions {
-        process_transaction(&mut accounts, &mut tx_map, &mut disputed, tx);
-    }
 
     write_accounts(&accounts).unwrap_or_else(|e| {
         event!(Level::ERROR, %e, "failed to write accounts");
