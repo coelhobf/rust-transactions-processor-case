@@ -4,7 +4,7 @@ use tokio_util::sync::CancellationToken;
 use transactions_processor::types::Account;
 use transactions_processor::Engine;
 
-fn parse_expected_accounts(path: &str) -> HashMap<u16, Account> {
+fn parse_expected_accounts(path: &str) -> HashMap<u32, Account> {
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
         .from_path(path)
@@ -18,7 +18,7 @@ fn parse_expected_accounts(path: &str) -> HashMap<u16, Account> {
     map
 }
 
-fn assert_accounts_match(actual: &HashMap<u16, Account>, expected: &HashMap<u16, Account>) {
+fn assert_accounts_match(actual: &HashMap<u32, Account>, expected: &HashMap<u32, Account>) {
     assert_eq!(
         actual.len(),
         expected.len(),

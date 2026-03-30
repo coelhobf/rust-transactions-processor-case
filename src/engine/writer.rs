@@ -67,12 +67,12 @@ pub async fn run_writer(
                     queries::upsert_account(&tx, account)?;
                     tx.execute(
                         "DELETE FROM disputes WHERE client_id = ?1",
-                        params![u32::from(account.client)],
+                        params![account.client],
                     )?;
                     for &tx_id in disputed {
                         tx.execute(
                             "INSERT INTO disputes (client_id, tx_id) VALUES (?1, ?2)",
-                            params![u32::from(account.client), tx_id],
+                            params![account.client, tx_id],
                         )?;
                     }
                 }

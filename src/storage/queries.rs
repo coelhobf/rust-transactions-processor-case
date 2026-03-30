@@ -30,7 +30,7 @@ pub fn get_tx_by_id(
     )?;
     let result = stmt.query_row(params![tx_id], |row| {
         Ok((
-            row.get::<_, u16>(0)?,
+            row.get::<_, u32>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
         ))
@@ -47,7 +47,7 @@ pub fn upsert_account(conn: &Connection, account: &Account) -> Result<()> {
         "INSERT OR REPLACE INTO accounts (client_id, available, held, total, locked)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
-            u32::from(account.client),
+            account.client,
             account.available.to_string(),
             account.held.to_string(),
             account.total.to_string(),
@@ -79,7 +79,7 @@ pub fn get_checkpoint(conn: &Connection) -> Result<u64> {
 pub fn get_disputes(conn: &Connection, client_id: ClientId) -> Result<Disputed> {
     let mut stmt =
         conn.prepare_cached("SELECT tx_id FROM disputes WHERE client_id = ?1")?;
-    let rows = stmt.query_map(params![u32::from(client_id)], |row| {
+    let rows = stmt.query_map(params![client_id], |row| {
         row.get::<_, u32>(0)
     })?;
     let mut set = Disputed::new();
@@ -98,8 +98,7 @@ pub fn get_all_accounts(conn: &Connection) -> Result<Accounts> {
         let held: String = row.get(2)?;
         let total: String = row.get(3)?;
         let locked: i32 = row.get(4)?;
-        #[allow(clippy::cast_possible_truncation)]
-        Ok((client_id as u16, available, held, total, locked != 0))
+        Ok((client_id, available, held, total, locked != 0))
     })?;
 
     let mut accounts = Accounts::new();

@@ -37,7 +37,11 @@ impl std::fmt::Display for TransactionType {
     }
 }
 
-pub type ClientId = u16;
+/// Widened from the spec's `u16` to `u32` to support the chaos test harness's
+/// client lifecycle model, which can simulate millions of unique clients over
+/// a single run.  The engine is width-agnostic (routes by value, not by range),
+/// so any valid `u16` CSV still parses correctly.
+pub type ClientId = u32;
 pub type TransactionId = u32;
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -71,7 +75,7 @@ impl Transaction {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Account {
-    pub client: u16,
+    pub client: ClientId,
     pub available: Decimal,
     pub held: Decimal,
     pub total: Decimal,

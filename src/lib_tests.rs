@@ -10,7 +10,7 @@ use crate::types::{
 };
 use crate::write_accounts;
 
-fn tx(tt: TransactionType, client: u16, id: u32, amount: Decimal) -> Transaction {
+fn tx(tt: TransactionType, client: u32, id: u32, amount: Decimal) -> Transaction {
     Transaction::new(tt, client, id, amount)
 }
 
@@ -23,7 +23,7 @@ struct ActorTestHarness {
 }
 
 impl ActorTestHarness {
-    fn new(client_id: u16) -> Self {
+    fn new(client_id: u32) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("test.db");
         let db_path_str = db_path.to_str().unwrap();
@@ -57,7 +57,7 @@ impl ActorTestHarness {
         )
     }
 
-    fn insert_tx_in_db(&self, tx_id: u32, client_id: u16, tx_type: &str, amount: &str) {
+    fn insert_tx_in_db(&self, tx_id: u32, client_id: u32, tx_type: &str, amount: &str) {
         let tmp_path = self._tmp_dir.path().join("test.db");
         let conn = rusqlite::Connection::open(tmp_path).unwrap();
         queries::insert_tx(&conn, tx_id, client_id, tx_type, amount).unwrap();

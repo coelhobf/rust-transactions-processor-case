@@ -7,7 +7,11 @@ use std::time::Duration;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
-use transactions_processor::chaos::{oracle, stream::SeededStream};
+use transactions_processor::chaos::{
+    oracle,
+    state::LifecycleConfig,
+    stream::{SeededStream, HEADER_LEN, ROW_SIZE},
+};
 use transactions_processor::types::Account;
 
 #[tokio::main]
@@ -22,7 +26,7 @@ async fn main() {
 
 struct ChaosConfig {
     seed: u64,
-    rows: u64,
+    lifecycle: LifecycleConfig,
     kills: u32,
     engine: PathBuf,
 }
@@ -111,15 +115,18 @@ fn random_kill_params(rng: &mut SmallRng) -> (KillTiming, KillSignal, Duration) 
 #[allow(clippy::too_many_lines)]
 async fn run_chaos(cfg: ChaosConfig) {
     eprintln!(
-        "[chaos] computing oracle (seed={}, rows={})...",
-        cfg.seed, cfg.rows
+        "[chaos] computing oracle (seed={}, clients={}, active={})...",
+        cfg.seed, cfg.lifecycle.total_clients, cfg.lifecycle.active_window
     );
-    let pool = oracle::run_oracle(cfg.seed, cfg.rows);
+    let (pool, total_rows) = oracle::run_oracle(cfg.seed, &cfg.lifecycle);
     let coverage_report = pool.coverage.report();
     let all_covered = pool.coverage.all_covered();
     let mut expected = pool.into_accounts();
     expected.sort_by_key(|a| a.client);
-    eprintln!("[chaos] oracle: {} accounts", expected.len());
+    eprintln!(
+        "[chaos] oracle: {} accounts, {total_rows} rows",
+        expected.len()
+    );
 
     let csv_path = PathBuf::from("/tmp/chaos_test.csv");
     let db_path = PathBuf::from("/tmp/chaos_test.db");
@@ -128,7 +135,7 @@ async fn run_chaos(cfg: ChaosConfig) {
         "[chaos] materializing CSV to {}...",
         csv_path.display()
     );
-    materialize_csv(cfg.seed, cfg.rows, &csv_path);
+    materialize_csv(cfg.seed, &cfg.lifecycle, &csv_path);
 
     let mut rng = SmallRng::seed_from_u64(cfg.seed ^ 0xdead_beef);
 
@@ -168,7 +175,7 @@ async fn run_chaos(cfg: ChaosConfig) {
             if consecutive_misses >= 20 {
                 eprintln!(
                     "[chaos] ABORT: engine completes before kills fire. \
-                     Increase --rows for longer processing time."
+                     Use more --clients for longer processing time."
                 );
                 process::exit(1);
             }
@@ -184,7 +191,10 @@ async fn run_chaos(cfg: ChaosConfig) {
     // -----------------------------------------------------------------------
     // Phase B: Multi-kill accumulative (no DB reset between kills)
     // -----------------------------------------------------------------------
-    eprintln!("[chaos] --- Phase B: multi-kill accumulative ({} kills) ---", cfg.kills);
+    eprintln!(
+        "[chaos] --- Phase B: multi-kill accumulative ({} kills) ---",
+        cfg.kills
+    );
     clean_db(&db_path);
     let mut multi_kills = 0u32;
     let mut multi_iteration = 0u32;
@@ -203,14 +213,17 @@ async fn run_chaos(cfg: ChaosConfig) {
             multi_kills += 1;
             multi_misses = 0;
             dump_db_state(&db_path);
-            eprintln!("[chaos] B[{multi_iteration}] killed ({multi_kills}/{} done)", cfg.kills);
+            eprintln!(
+                "[chaos] B[{multi_iteration}] killed ({multi_kills}/{} done)",
+                cfg.kills
+            );
         } else {
             multi_misses += 1;
             eprintln!("[chaos] B[{multi_iteration}] engine completed before kill");
             if multi_misses >= 20 {
                 eprintln!(
                     "[chaos] ABORT: engine completes before kills fire. \
-                     Increase --rows for longer processing time."
+                     Use more --clients for longer processing time."
                 );
                 process::exit(1);
             }
@@ -300,8 +313,11 @@ async fn run_chaos(cfg: ChaosConfig) {
     eprintln!("[chaos] temp files cleaned up");
 
     eprintln!(
-        "[chaos] ALL PHASES PASS (seed={}, rows={}, kills={})",
-        cfg.seed, cfg.rows, cfg.kills
+        "[chaos] ALL PHASES PASS (seed={}, clients={}, active={}, rows={total_rows}, kills={})",
+        cfg.seed,
+        cfg.lifecycle.total_clients,
+        cfg.lifecycle.active_window,
+        cfg.kills
     );
 }
 
@@ -397,8 +413,8 @@ async fn run_to_completion(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn materialize_csv(seed: u64, rows: u64, path: &Path) {
-    let mut stream = SeededStream::new(seed, rows);
+fn materialize_csv(seed: u64, config: &LifecycleConfig, path: &Path) {
+    let mut stream = SeededStream::new(seed, config.clone());
     let file = std::fs::File::create(path).expect("failed to create CSV");
     let mut writer = std::io::BufWriter::new(file);
     let mut buf = [0u8; 8192];
@@ -410,6 +426,10 @@ fn materialize_csv(seed: u64, rows: u64, path: &Path) {
         writer.write_all(&buf[..n]).expect("file write failed");
     }
     writer.flush().expect("flush failed");
+    eprintln!(
+        "[chaos] materialized {} rows",
+        stream.row_index()
+    );
 }
 
 fn dump_db_state(db_path: &Path) {
@@ -421,7 +441,11 @@ fn dump_db_state(db_path: &Path) {
         return;
     };
     let checkpoint: i64 = conn
-        .query_row("SELECT last_byte_offset FROM checkpoint WHERE id = 1", [], |r| r.get(0))
+        .query_row(
+            "SELECT last_byte_offset FROM checkpoint WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
         .unwrap_or(0);
     let n_accounts: i64 = conn
         .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
@@ -432,8 +456,12 @@ fn dump_db_state(db_path: &Path) {
     let n_txs: i64 = conn
         .query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get(0))
         .unwrap_or(0);
-    #[allow(clippy::cast_possible_truncation)]
-    let row_est = if checkpoint > 22 { (checkpoint - 22) / 44 } else { 0 };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let row_est = if checkpoint as u64 > HEADER_LEN {
+        (checkpoint as u64 - HEADER_LEN) / ROW_SIZE
+    } else {
+        0
+    };
     eprintln!(
         "[chaos] DB: checkpoint={checkpoint} (~row {row_est}), \
          accounts={n_accounts}, disputes={n_disputes}, txs={n_txs}"
@@ -476,10 +504,7 @@ fn verify_accounts(expected: &[Account], actual: &[Account]) {
             || exp.total != act.total
             || exp.locked != act.locked
         {
-            eprintln!(
-                "[chaos] MISMATCH client {}:",
-                exp.client
-            );
+            eprintln!("[chaos] MISMATCH client {}:", exp.client);
             eprintln!(
                 "  expected: available={} held={} total={} locked={}",
                 exp.available, exp.held, exp.total, exp.locked
@@ -505,7 +530,8 @@ fn verify_accounts(expected: &[Account], actual: &[Account]) {
 fn parse_args() -> ChaosConfig {
     let args: Vec<String> = env::args().collect();
     let mut seed: Option<u64> = None;
-    let mut rows: Option<u64> = None;
+    let mut clients: Option<u32> = None;
+    let mut active: Option<usize> = None;
     let mut kills: Option<u32> = None;
     let mut engine: Option<PathBuf> = None;
 
@@ -514,36 +540,19 @@ fn parse_args() -> ChaosConfig {
         match args[i].as_str() {
             "--seed" => {
                 i += 1;
-                seed = Some(
-                    args.get(i)
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or_else(|| {
-                            eprintln!("--seed requires a u64 value");
-                            process::exit(1);
-                        }),
-                );
+                seed = Some(parse_val(&args, i, "--seed"));
             }
-            "--rows" => {
+            "--clients" => {
                 i += 1;
-                rows = Some(
-                    args.get(i)
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or_else(|| {
-                            eprintln!("--rows requires a u64 value");
-                            process::exit(1);
-                        }),
-                );
+                clients = Some(parse_val(&args, i, "--clients"));
+            }
+            "--active" => {
+                i += 1;
+                active = Some(parse_val(&args, i, "--active"));
             }
             "--kills" => {
                 i += 1;
-                kills = Some(
-                    args.get(i)
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or_else(|| {
-                            eprintln!("--kills requires a u32 value");
-                            process::exit(1);
-                        }),
-                );
+                kills = Some(parse_val(&args, i, "--kills"));
             }
             "--engine" => {
                 i += 1;
@@ -566,22 +575,44 @@ fn parse_args() -> ChaosConfig {
         print_usage();
         process::exit(1);
     });
-    let rows = rows.unwrap_or_else(|| {
-        print_usage();
-        process::exit(1);
-    });
-    let kills = kills.unwrap_or(10);
-    let engine = engine
-        .unwrap_or_else(|| PathBuf::from("target/release/transactions_processor"));
 
-    ChaosConfig { seed, rows, kills, engine }
+    let mut lifecycle = LifecycleConfig::default();
+    if let Some(c) = clients {
+        lifecycle.total_clients = c;
+    }
+    if let Some(a) = active {
+        lifecycle.active_window = a;
+    }
+
+    let kills = kills.unwrap_or(10);
+    let engine =
+        engine.unwrap_or_else(|| PathBuf::from("target/release/transactions_processor"));
+
+    ChaosConfig {
+        seed,
+        lifecycle,
+        kills,
+        engine,
+    }
+}
+
+fn parse_val<T: std::str::FromStr>(args: &[String], idx: usize, flag: &str) -> T {
+    args.get(idx)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            eprintln!("{flag} requires a value");
+            process::exit(1);
+        })
 }
 
 fn print_usage() {
     eprintln!(
-        "Usage: chaos --seed <u64> --rows <u64> [--kills <u32>] [--engine <path>]\n\n\
+        "Usage: chaos --seed <u64> [--clients <u32>] [--active <usize>] \
+         [--kills <u32>] [--engine <path>]\n\n\
          Spawns the engine, randomly kills it, verifies correctness against oracle.\n\
-         --kills: number of accumulative kills in Phase B (default: 10)\n\
+         --clients: total unique clients (default: 5000)\n\
+         --active:  max concurrent active clients (default: 1000)\n\
+         --kills:   number of accumulative kills in Phase B (default: 10)\n\
          Default --engine: target/release/transactions_processor"
     );
 }

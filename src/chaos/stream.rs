@@ -1,15 +1,13 @@
 use std::collections::VecDeque;
 use std::io::{self, Read};
 
-use rand::Rng;
-
 use super::state::{
-    format_amount_padded, row_rng, ClientPool, LogicalRow, NUM_CLIENTS,
+    format_amount_padded, row_rng, scramble_tx_id, ClientPool, LifecycleConfig, LogicalRow,
 };
 
 pub const CSV_HEADER: &[u8] = b"type,client,tx,amount\n";
 pub const HEADER_LEN: u64 = CSV_HEADER.len() as u64;
-pub const ROW_SIZE: u64 = 44;
+pub const ROW_SIZE: u64 = 46;
 
 const SNAPSHOT_INTERVAL: u64 = 100_000;
 
@@ -20,7 +18,7 @@ pub fn format_row(row: &LogicalRow) -> Vec<u8> {
         None => " ".repeat(15),
     };
     let bytes = format!(
-        "{:<10},{:05},{:010},{amount_str}\n",
+        "{:<10},{:07},{:010},{amount_str}\n",
         row.tx_type, row.client_id, row.tx_id,
     )
     .into_bytes();
@@ -47,26 +45,26 @@ struct Snapshot {
 pub struct SeededStream {
     seed: u64,
     row_index: u64,
-    total_rows: u64,
     buf: VecDeque<u8>,
     pool: ClientPool,
     tx_counter: u32,
     header_emitted: bool,
     snapshots: Vec<Snapshot>,
+    done: bool,
 }
 
 impl SeededStream {
     #[must_use]
-    pub fn new(seed: u64, total_rows: u64) -> Self {
+    pub fn new(seed: u64, config: LifecycleConfig) -> Self {
         Self {
             seed,
             row_index: 0,
-            total_rows,
             buf: VecDeque::new(),
-            pool: ClientPool::new(seed),
+            pool: ClientPool::new(seed, config),
             tx_counter: 1,
             header_emitted: false,
             snapshots: Vec::new(),
+            done: false,
         }
     }
 
@@ -80,40 +78,56 @@ impl SeededStream {
         self.pool
     }
 
+    #[must_use]
+    pub fn row_index(&self) -> u64 {
+        self.row_index
+    }
+
     fn maybe_snapshot(&mut self) {
         if self.row_index > 0 && self.row_index.is_multiple_of(SNAPSHOT_INTERVAL) {
             self.snapshots.push(Snapshot {
                 row_index: self.row_index,
                 tx_counter: self.tx_counter,
-                pool: self.pool.clone(),
+                pool: self.pool.clone_for_snapshot(),
             });
         }
     }
 
-    fn generate_next_row(&mut self) -> Vec<u8> {
+    /// Returns None when all clients have completed their lifecycles.
+    fn generate_next_row(&mut self) -> Option<Vec<u8>> {
         self.maybe_snapshot();
 
+        self.pool.step_lifecycle();
+        if !self.pool.has_active_clients() {
+            self.done = true;
+            return None;
+        }
+
         let mut rng = row_rng(self.seed, self.row_index);
-        let client_idx = rng.gen_range(0..NUM_CLIENTS);
-        let tx_id = self.tx_counter;
+        let tx_id = scramble_tx_id(self.tx_counter);
         self.tx_counter = self.tx_counter.wrapping_add(1);
 
-        let row = self.pool.pick_transaction(&mut rng, client_idx, tx_id);
+        let row = self.pool.pick_transaction(&mut rng, tx_id);
         self.pool.apply_transaction(&row);
         self.row_index += 1;
 
-        format_row(&row)
+        Some(format_row(&row))
     }
 
     pub fn advance_state_only(&mut self) {
         self.maybe_snapshot();
 
+        self.pool.step_lifecycle();
+        if !self.pool.has_active_clients() {
+            self.done = true;
+            return;
+        }
+
         let mut rng = row_rng(self.seed, self.row_index);
-        let client_idx = rng.gen_range(0..NUM_CLIENTS);
-        let tx_id = self.tx_counter;
+        let tx_id = scramble_tx_id(self.tx_counter);
         self.tx_counter = self.tx_counter.wrapping_add(1);
 
-        let row = self.pool.pick_transaction(&mut rng, client_idx, tx_id);
+        let row = self.pool.pick_transaction(&mut rng, tx_id);
         self.pool.apply_transaction(&row);
         self.row_index += 1;
     }
@@ -125,15 +139,22 @@ impl SeededStream {
             .rev()
             .find(|s| s.row_index <= target_row)
             .map_or_else(
-                || (0, 1, ClientPool::new(self.seed)),
+                || {
+                    (
+                        0,
+                        1,
+                        ClientPool::new(self.seed, self.pool.config().clone()),
+                    )
+                },
                 |s| (s.row_index, s.tx_counter, s.pool.clone()),
             );
 
         self.pool = start_pool;
         self.tx_counter = start_counter;
         self.row_index = start_row;
+        self.done = false;
 
-        while self.row_index < target_row {
+        while self.row_index < target_row && !self.done {
             self.advance_state_only();
         }
 
@@ -162,11 +183,13 @@ impl Read for SeededStream {
         }
 
         while self.buf.is_empty() {
-            if self.row_index >= self.total_rows {
+            if self.done {
                 return Ok(0);
             }
-            let row_bytes = self.generate_next_row();
-            self.buf.extend(row_bytes);
+            match self.generate_next_row() {
+                Some(row_bytes) => self.buf.extend(row_bytes),
+                None => return Ok(0),
+            }
         }
 
         let n = buf.len().min(self.buf.len());

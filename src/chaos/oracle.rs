@@ -1,28 +1,33 @@
-use rand::Rng;
-
 use crate::types::Account;
 
-use super::state::{row_rng, ClientPool, NUM_CLIENTS};
+use super::state::{row_rng, scramble_tx_id, ClientPool, LifecycleConfig};
 
 #[must_use]
-pub fn compute_expected(seed: u64, n_rows: u64) -> Vec<Account> {
-    run_oracle(seed, n_rows).into_accounts()
+pub fn compute_expected(seed: u64, config: &LifecycleConfig) -> (Vec<Account>, u64) {
+    let (pool, total_rows) = run_oracle(seed, config);
+    (pool.into_accounts(), total_rows)
 }
 
 #[must_use]
-pub fn run_oracle(seed: u64, n_rows: u64) -> ClientPool {
-    let mut pool = ClientPool::new(seed);
+pub fn run_oracle(seed: u64, config: &LifecycleConfig) -> (ClientPool, u64) {
+    let mut pool = ClientPool::new(seed, config.clone());
     let mut tx_counter: u32 = 1;
+    let mut row_idx: u64 = 0;
 
-    for row_idx in 0..n_rows {
+    loop {
+        pool.step_lifecycle();
+        if !pool.has_active_clients() {
+            break;
+        }
+
         let mut rng = row_rng(seed, row_idx);
-        let client_idx = rng.gen_range(0..NUM_CLIENTS);
-        let tx_id = tx_counter;
+        let tx_id = scramble_tx_id(tx_counter);
         tx_counter = tx_counter.wrapping_add(1);
 
-        let row = pool.pick_transaction(&mut rng, client_idx, tx_id);
+        let row = pool.pick_transaction(&mut rng, tx_id);
         pool.apply_transaction(&row);
+        row_idx += 1;
     }
 
-    pool
+    (pool, row_idx)
 }
