@@ -298,16 +298,18 @@ fn dispute_wrong_client() {
 }
 
 #[test]
-fn dispute_insufficient_available() {
+fn dispute_succeeds_even_when_available_goes_negative() {
     let mut h = ActorTestHarness::new(1);
     h.process(&tx(TransactionType::Deposit, 1, 1, dec!(100)))
         .unwrap();
     h.process(&tx(TransactionType::Withdrawal, 1, 2, dec!(90)))
         .unwrap();
     let result = h.process(&tx(TransactionType::Dispute, 1, 1, Decimal::ZERO));
-    assert!(matches!(result, Err(EngineError::InsufficientFunds)));
-    assert_eq!(h.account.available, dec!(10));
-    assert_eq!(h.account.held, Decimal::ZERO);
+    assert!(result.is_ok());
+    assert_eq!(h.account.available, dec!(-90));
+    assert_eq!(h.account.held, dec!(100));
+    assert_eq!(h.account.total, dec!(10));
+    assert!(h.disputed.contains(&1));
 }
 
 // ===== process_actor_transaction: Resolve =====
@@ -340,16 +342,23 @@ fn resolve_not_disputed() {
 }
 
 #[test]
-fn resolve_insufficient_held() {
+fn dispute_after_partial_withdrawal_then_resolve() {
     let mut h = ActorTestHarness::new(1);
     h.process(&tx(TransactionType::Deposit, 1, 1, dec!(100)))
         .unwrap();
+    h.process(&tx(TransactionType::Withdrawal, 1, 2, dec!(60)))
+        .unwrap();
     h.process(&tx(TransactionType::Dispute, 1, 1, Decimal::ZERO))
         .unwrap();
-    h.account.held = Decimal::ZERO;
-    let result = h.process(&tx(TransactionType::Resolve, 1, 1, Decimal::ZERO));
-    assert!(matches!(result, Err(EngineError::InsufficientFunds)));
-    assert!(h.disputed.contains(&1));
+    assert_eq!(h.account.available, dec!(-60));
+    assert_eq!(h.account.held, dec!(100));
+    assert_eq!(h.account.total, dec!(40));
+
+    h.process(&tx(TransactionType::Resolve, 1, 1, Decimal::ZERO))
+        .unwrap();
+    assert_eq!(h.account.available, dec!(40));
+    assert_eq!(h.account.held, Decimal::ZERO);
+    assert_eq!(h.account.total, dec!(40));
 }
 
 // ===== process_actor_transaction: Chargeback =====

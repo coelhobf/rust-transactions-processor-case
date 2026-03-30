@@ -555,10 +555,6 @@ impl ClientPool {
                     return None;
                 }
                 let ref_tx = client.first_undisputed_deposit()?;
-                let &amt = client.tx_amounts.get(&ref_tx)?;
-                if client.available < amt {
-                    return None;
-                }
                 Some(LogicalRow {
                     tx_type: "dispute",
                     client_id,
@@ -572,10 +568,6 @@ impl ClientPool {
                     return None;
                 }
                 let ref_tx = client.first_undisputed_withdrawal()?;
-                let &amt = client.tx_amounts.get(&ref_tx)?;
-                if client.available < amt {
-                    return None;
-                }
                 Some(LogicalRow {
                     tx_type: "dispute",
                     client_id,
@@ -589,10 +581,6 @@ impl ClientPool {
                     return None;
                 }
                 let ref_tx = client.first_disputed()?;
-                let &amt = client.tx_amounts.get(&ref_tx)?;
-                if client.held < amt {
-                    return None;
-                }
                 Some(LogicalRow {
                     tx_type: "resolve",
                     client_id,
@@ -719,9 +707,7 @@ impl ClientPool {
                     ac.budget_remaining = ac.budget_remaining.saturating_sub(1);
                     return;
                 }
-                if let Some(&amount) = ac.state.tx_amounts.get(&row.tx_id)
-                    && ac.state.available >= amount
-                {
+                if let Some(&amount) = ac.state.tx_amounts.get(&row.tx_id) {
                     ac.state.available -= amount;
                     ac.state.held += amount;
                     ac.state.disputed.insert(row.tx_id);
@@ -732,9 +718,7 @@ impl ClientPool {
                     ac.budget_remaining = ac.budget_remaining.saturating_sub(1);
                     return;
                 }
-                if let Some(&amount) = ac.state.tx_amounts.get(&row.tx_id)
-                    && ac.state.held >= amount
-                {
+                if let Some(&amount) = ac.state.tx_amounts.get(&row.tx_id) {
                     ac.state.held -= amount;
                     ac.state.available += amount;
                     ac.state.disputed.remove(&row.tx_id);
@@ -745,9 +729,7 @@ impl ClientPool {
                     ac.budget_remaining = ac.budget_remaining.saturating_sub(1);
                     return;
                 }
-                if let Some(&amount) = ac.state.tx_amounts.get(&row.tx_id)
-                    && ac.state.held >= amount
-                {
+                if let Some(&amount) = ac.state.tx_amounts.get(&row.tx_id) {
                     ac.state.held -= amount;
                 }
                 ac.state.disputed.remove(&row.tx_id);

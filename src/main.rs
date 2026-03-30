@@ -1,4 +1,5 @@
 use std::env;
+use std::path::PathBuf;
 use std::process;
 
 use tokio_util::sync::CancellationToken;
@@ -24,9 +25,9 @@ async fn main() {
             .init();
     }
 
-    let (csv_path, db_path) = parse_args();
+    let (csv_path, db_path, ephemeral) = parse_args();
 
-    event!(Level::INFO, path = %csv_path, db = %db_path, "starting transactions processor");
+    event!(Level::INFO, path = %csv_path, db = %db_path, ephemeral, "starting transactions processor");
 
     let snapshotter = transactions_processor::metrics::init_recorder();
 
@@ -63,7 +64,7 @@ async fn main() {
         cancel_signal.cancel();
     });
 
-    let engine = Engine::new(csv_path.clone(), db_path);
+    let engine = Engine::new(csv_path.clone(), db_path.clone());
     let accounts = engine.process(cancel).await.unwrap_or_else(|e| {
         event!(Level::ERROR, path = %csv_path, %e, "failed to process transactions");
         process::exit(1);
@@ -74,16 +75,35 @@ async fn main() {
         process::exit(1);
     });
 
+    if ephemeral {
+        cleanup_ephemeral_db(&db_path);
+    }
+
     event!(Level::INFO, "done");
 }
 
-fn parse_args() -> (String, String) {
+fn parse_args() -> (String, String, bool) {
     let csv_path = env::args().nth(1).unwrap_or_else(|| {
         eprintln!("Usage: transactions_processor <transactions.csv>");
         process::exit(1);
     });
 
-    let db_path = env::var("ENGINE_DB_PATH").unwrap_or_else(|_| "engine_state.db".to_string());
+    let (db_path, ephemeral) = match env::var("ENGINE_DB_PATH") {
+        Ok(p) => (p, false),
+        Err(_) => {
+            let tmp = env::temp_dir().join(format!("engine_{}.db", process::id()));
+            (tmp.to_string_lossy().to_string(), true)
+        }
+    };
 
-    (csv_path, db_path)
+    (csv_path, db_path, ephemeral)
+}
+
+fn cleanup_ephemeral_db(db_path: &str) {
+    let base = PathBuf::from(db_path);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = base.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
 }

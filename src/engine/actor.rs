@@ -102,16 +102,6 @@ pub(crate) fn process_actor_transaction(
             }
             let amount =
                 lookup_original_amount(local_txs, read_conn, tx.transaction_id, tx.client_id)?;
-            if account.available < amount {
-                event!(
-                    Level::WARN,
-                    tx_id = tx.transaction_id,
-                    "insufficient available funds to dispute"
-                );
-                metrics::counter!("transactions_failed_total", "reason" => "insufficient_funds")
-                    .increment(1);
-                return Err(EngineError::InsufficientFunds);
-            }
             account.available -= amount;
             account.held += amount;
             account.update_total();
@@ -132,16 +122,6 @@ pub(crate) fn process_actor_transaction(
             }
             let amount =
                 lookup_original_amount(local_txs, read_conn, tx.transaction_id, tx.client_id)?;
-            if account.held < amount {
-                event!(
-                    Level::WARN,
-                    tx_id = tx.transaction_id,
-                    "insufficient held funds to resolve"
-                );
-                metrics::counter!("transactions_failed_total", "reason" => "insufficient_funds")
-                    .increment(1);
-                return Err(EngineError::InsufficientFunds);
-            }
             account.held -= amount;
             account.available += amount;
             account.update_total();
@@ -162,10 +142,8 @@ pub(crate) fn process_actor_transaction(
             }
             let amount =
                 lookup_original_amount(local_txs, read_conn, tx.transaction_id, tx.client_id)?;
-            if account.held >= amount {
-                account.held -= amount;
-                account.update_total();
-            }
+            account.held -= amount;
+            account.update_total();
             disputed.remove(&tx.transaction_id);
             account.locked = true;
             metrics::counter!("chargebacks_total").increment(1);

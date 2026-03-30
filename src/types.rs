@@ -100,7 +100,6 @@ impl Account {
 }
 
 pub type Accounts = HashMap<ClientId, Account>;
-pub type Transactions = HashMap<TransactionId, Transaction>;
 pub type Disputed = HashSet<TransactionId>;
 
 #[derive(Debug, PartialEq, thiserror::Error)]

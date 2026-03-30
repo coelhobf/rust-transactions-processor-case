@@ -112,6 +112,24 @@ async fn case_5_locked_account_rejects_subsequent() {
 }
 
 #[tokio::test]
+async fn case_6_dispute_after_withdrawal() {
+    run_async_test(
+        "tests/fixtures/transactions_6.csv",
+        "tests/fixtures/accounts_6.csv",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn case_7_chargeback_after_withdrawal() {
+    run_async_test(
+        "tests/fixtures/transactions_7.csv",
+        "tests/fixtures/accounts_7.csv",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn basic_csv() {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let db_path = tmp.path().join("basic.db");

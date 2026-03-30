@@ -9,7 +9,7 @@ cargo build --release
 cargo run --release -- transactions.csv > accounts.csv
 ```
 
-The only required argument is the CSV file path (positional). The database path defaults to `engine_state.db` in the current directory and can be overridden via the `ENGINE_DB_PATH` environment variable.
+The only required argument is the CSV file path (positional). By default the engine uses an ephemeral database in the OS temp directory, cleaned up after the run completes, so consecutive invocations are fully stateless. To enable persistent crash recovery (resume after interruption), set `ENGINE_DB_PATH` to an explicit path:
 
 All diagnostic output goes to stderr. Control verbosity with `RUST_LOG`:
 
@@ -141,7 +141,7 @@ The `disputed` `HashSet` per actor (tracking which transactions are under active
 
 ### Transaction semantics
 
-1. **Dispute on withdrawals**: Withdrawals can be disputed using the same hold/release logic as deposits. If the client's available funds dropped below the withdrawal amount since execution, the dispute is silently rejected (insufficient available funds to hold).
+1. **Dispute on withdrawals**: Withdrawals can be disputed using the same hold/release logic as deposits. Per the spec, available funds decrease by the disputed amount unconditionally -- available may go negative during a dispute, correctly modeling funds under investigation (e.g., a deposit is disputed after the client has already withdrawn part of it).
 
 2. **Double-dispute**: Disputing an already-disputed transaction returns `DuplicateDispute` and has no effect on balances.
 
@@ -193,7 +193,7 @@ cargo run --features chaos --bin chaos --release -- \
 
 ### Integration tests (`tests/integration.rs`)
 
-8 async tests running the full engine against fixture CSV files:
+10 async tests running the full engine against fixture CSV files:
 
 | Fixture pair | Scenario |
 |---|---|
@@ -202,6 +202,8 @@ cargo run --features chaos --bin chaos --release -- \
 | `transactions_3` / `accounts_3` | Dispute then chargeback |
 | `transactions_4` / `accounts_4` | Error cases (bad types, wrong client) |
 | `transactions_5` / `accounts_5` | Locked account rejects further txs |
+| `transactions_6` / `accounts_6` | Dispute after partial withdrawal, then resolve |
+| `transactions_7` / `accounts_7` | Dispute after partial withdrawal, then chargeback (negative available) |
 | `basic.csv` | Deposit + failed withdrawal (insufficient funds) |
 | `dispute_lifecycle.csv` | Full dispute/resolve and dispute/chargeback lifecycle |
 | `checkpoint_resume` | Two full runs on the same DB produce identical output |
