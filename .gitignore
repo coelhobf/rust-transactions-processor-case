@@ -2,3 +2,4 @@
 /src-expanded
 **/*.rs.bk
 .DS_Store
+*.db

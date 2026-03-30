@@ -1,10 +1,13 @@
 use std::env;
 use std::process;
+
+use tokio_util::sync::CancellationToken;
 use tracing::{Level, event};
 
-use transactions_processor::{process_csv, write_accounts};
+use transactions_processor::{Engine, write_accounts};
 
-fn main() {
+#[tokio::main]
+async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -13,15 +16,27 @@ fn main() {
         .with_writer(std::io::stderr)
         .init();
 
-    let csv_path = env::args().nth(1).unwrap_or_else(|| {
-        event!(Level::ERROR, "no CSV path provided");
-        eprintln!("Usage: transactions_processor <transactions.csv>");
-        process::exit(1);
+    let (csv_path, db_path) = parse_args();
+
+    event!(Level::INFO, path = %csv_path, db = %db_path, "starting transactions processor");
+
+    let snapshotter = transactions_processor::metrics::init_recorder();
+
+    let cancel = CancellationToken::new();
+    let cancel_signal = cancel.clone();
+
+    let _metrics_handle =
+        transactions_processor::metrics::spawn_flush_task(snapshotter, cancel.clone());
+
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            event!(Level::WARN, "received ctrl-c, shutting down gracefully");
+            cancel_signal.cancel();
+        }
     });
 
-    event!(Level::INFO, path = %csv_path, "starting transactions processor");
-
-    let accounts = process_csv(&csv_path).unwrap_or_else(|e| {
+    let engine = Engine::new(csv_path.clone(), db_path);
+    let accounts = engine.process(cancel).await.unwrap_or_else(|e| {
         event!(Level::ERROR, path = %csv_path, %e, "failed to process transactions");
         process::exit(1);
     });
@@ -32,4 +47,16 @@ fn main() {
     });
 
     event!(Level::INFO, "done");
+}
+
+fn parse_args() -> (String, String) {
+    let csv_path = env::args().nth(1).unwrap_or_else(|| {
+        eprintln!("Usage: transactions_processor <transactions.csv>");
+        process::exit(1);
+    });
+
+    let db_path =
+        env::var("ENGINE_DB_PATH").unwrap_or_else(|_| "engine_state.db".to_string());
+
+    (csv_path, db_path)
 }

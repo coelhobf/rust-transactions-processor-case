@@ -25,8 +25,20 @@ pub enum TransactionType {
     Chargeback,
 }
 
-type ClientId = u16;
-type TransactionId = u32;
+impl std::fmt::Display for TransactionType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Deposit => write!(f, "deposit"),
+            Self::Withdrawal => write!(f, "withdrawal"),
+            Self::Dispute => write!(f, "dispute"),
+            Self::Resolve => write!(f, "resolve"),
+            Self::Chargeback => write!(f, "chargeback"),
+        }
+    }
+}
+
+pub type ClientId = u16;
+pub type TransactionId = u32;
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Transaction {
@@ -40,7 +52,24 @@ pub struct Transaction {
     pub amount: Decimal,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+impl Transaction {
+    #[must_use]
+    pub fn new(
+        transaction_type: TransactionType,
+        client_id: ClientId,
+        transaction_id: TransactionId,
+        amount: Decimal,
+    ) -> Self {
+        Self {
+            transaction_type,
+            client_id,
+            transaction_id,
+            amount,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Account {
     pub client: u16,
     pub available: Decimal,
@@ -50,6 +79,7 @@ pub struct Account {
 }
 
 impl Account {
+    #[must_use]
     pub fn new(client_id: ClientId) -> Self {
         Self {
             client: client_id,
@@ -68,3 +98,39 @@ impl Account {
 pub type Accounts = HashMap<ClientId, Account>;
 pub type Transactions = HashMap<TransactionId, Transaction>;
 pub type Disputed = HashSet<TransactionId>;
+
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum EngineError {
+    #[error("insufficient funds")]
+    InsufficientFunds,
+    #[error("account is locked")]
+    AccountLocked,
+    #[error("unknown transaction {0}")]
+    UnknownTransaction(TransactionId),
+    #[error("transaction {0} is not under dispute")]
+    TransactionNotDisputed(TransactionId),
+    #[error("transaction {0} is already under dispute")]
+    DuplicateDispute(TransactionId),
+    #[error("client mismatch for transaction {0}")]
+    ClientMismatch(TransactionId),
+}
+
+pub enum WriteCommand {
+    InsertTransaction {
+        tx_id: TransactionId,
+        client_id: ClientId,
+        tx_type: String,
+        amount: String,
+    },
+    UpsertAccount {
+        account: Account,
+    },
+    FlushAndShutdown {
+        byte_offset: u64,
+    },
+}
+
+pub enum ActorMessage {
+    ProcessTransaction(Transaction),
+    Shutdown,
+}
