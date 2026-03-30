@@ -10,7 +10,7 @@ use rand::{Rng, SeedableRng};
 use transactions_processor::chaos::{
     oracle,
     state::LifecycleConfig,
-    stream::{SeededStream, HEADER_LEN, ROW_SIZE},
+    stream::{HEADER_LEN, ROW_SIZE, SeededStream},
 };
 use transactions_processor::types::Account;
 
@@ -64,11 +64,7 @@ impl KillCounts {
     }
 
     fn minimums_met(&self) -> bool {
-        self.early >= 2
-            && self.mid >= 2
-            && self.late >= 1
-            && self.sigterm >= 2
-            && self.sigkill >= 2
+        self.early >= 2 && self.mid >= 2 && self.late >= 1 && self.sigterm >= 2 && self.sigkill >= 2
     }
 
     fn record(&mut self, timing: KillTiming, signal: KillSignal) {
@@ -131,10 +127,7 @@ async fn run_chaos(cfg: ChaosConfig) {
     let csv_path = PathBuf::from("/tmp/chaos_test.csv");
     let db_path = PathBuf::from("/tmp/chaos_test.db");
 
-    eprintln!(
-        "[chaos] materializing CSV to {}...",
-        csv_path.display()
-    );
+    eprintln!("[chaos] materializing CSV to {}...", csv_path.display());
     materialize_csv(cfg.seed, &cfg.lifecycle, &csv_path);
 
     let mut rng = SmallRng::seed_from_u64(cfg.seed ^ 0xdead_beef);
@@ -154,8 +147,7 @@ async fn run_chaos(cfg: ChaosConfig) {
         clean_db(&db_path);
         eprintln!("[chaos] A[{iteration}] {timing:?}/{sig:?} after {delay:?}");
 
-        let killed =
-            spawn_and_kill(&cfg.engine, &csv_path, &db_path, delay, sig).await;
+        let killed = spawn_and_kill(&cfg.engine, &csv_path, &db_path, delay, sig).await;
 
         if killed {
             counts.record(timing, sig);
@@ -206,8 +198,7 @@ async fn run_chaos(cfg: ChaosConfig) {
 
         eprintln!("[chaos] B[{multi_iteration}] {timing:?}/{sig:?} after {delay:?}");
 
-        let killed =
-            spawn_and_kill(&cfg.engine, &csv_path, &db_path, delay, sig).await;
+        let killed = spawn_and_kill(&cfg.engine, &csv_path, &db_path, delay, sig).await;
 
         if killed {
             multi_kills += 1;
@@ -245,8 +236,7 @@ async fn run_chaos(cfg: ChaosConfig) {
     let stdout1 = run_to_completion(&cfg.engine, &csv_path, &db_path).await;
 
     {
-        let conn = rusqlite::Connection::open(&db_path)
-            .expect("failed to open DB for state reset");
+        let conn = rusqlite::Connection::open(&db_path).expect("failed to open DB for state reset");
         conn.execute_batch(
             "DELETE FROM transactions; \
              DELETE FROM accounts; \
@@ -280,8 +270,14 @@ async fn run_chaos(cfg: ChaosConfig) {
                  run1: available={} held={} total={} locked={}\n  \
                  run2: available={} held={} total={} locked={}",
                 a.client,
-                a.available, a.held, a.total, a.locked,
-                b.available, b.held, b.total, b.locked,
+                a.available,
+                a.held,
+                a.total,
+                a.locked,
+                b.available,
+                b.held,
+                b.total,
+                b.locked,
             );
             mismatches += 1;
         }
@@ -314,10 +310,7 @@ async fn run_chaos(cfg: ChaosConfig) {
 
     eprintln!(
         "[chaos] ALL PHASES PASS (seed={}, clients={}, active={}, rows={total_rows}, kills={})",
-        cfg.seed,
-        cfg.lifecycle.total_clients,
-        cfg.lifecycle.active_window,
-        cfg.kills
+        cfg.seed, cfg.lifecycle.total_clients, cfg.lifecycle.active_window, cfg.kills
     );
 }
 
@@ -372,9 +365,7 @@ async fn kill_child(child: &mut tokio::process::Child, signal: KillSignal) {
             {
                 child.kill().await.ok();
                 child.wait().await.ok();
-                eprintln!(
-                    "[chaos] WARN: engine did not exit after SIGTERM+10s, force-killed"
-                );
+                eprintln!("[chaos] WARN: engine did not exit after SIGTERM+10s, force-killed");
             }
         }
         KillSignal::Kill => {
@@ -384,11 +375,7 @@ async fn kill_child(child: &mut tokio::process::Child, signal: KillSignal) {
     }
 }
 
-async fn run_to_completion(
-    engine: &Path,
-    csv_path: &Path,
-    db_path: &Path,
-) -> Vec<u8> {
+async fn run_to_completion(engine: &Path, csv_path: &Path, db_path: &Path) -> Vec<u8> {
     let output = tokio::process::Command::new(engine)
         .arg(csv_path)
         .env("ENGINE_DB_PATH", db_path.as_os_str())
@@ -399,10 +386,7 @@ async fn run_to_completion(
         .expect("failed to run engine");
 
     if !output.status.success() {
-        eprintln!(
-            "[chaos] FAIL: engine exited with {:?}",
-            output.status
-        );
+        eprintln!("[chaos] FAIL: engine exited with {:?}", output.status);
         process::exit(1);
     }
 
@@ -426,17 +410,13 @@ fn materialize_csv(seed: u64, config: &LifecycleConfig, path: &Path) {
         writer.write_all(&buf[..n]).expect("file write failed");
     }
     writer.flush().expect("flush failed");
-    eprintln!(
-        "[chaos] materialized {} rows",
-        stream.row_index()
-    );
+    eprintln!("[chaos] materialized {} rows", stream.row_index());
 }
 
 fn dump_db_state(db_path: &Path) {
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) else {
+    let Ok(conn) =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
         eprintln!("[chaos] (no DB to inspect)");
         return;
     };
@@ -585,8 +565,7 @@ fn parse_args() -> ChaosConfig {
     }
 
     let kills = kills.unwrap_or(10);
-    let engine =
-        engine.unwrap_or_else(|| PathBuf::from("target/release/transactions_processor"));
+    let engine = engine.unwrap_or_else(|| PathBuf::from("target/release/transactions_processor"));
 
     ChaosConfig {
         seed,

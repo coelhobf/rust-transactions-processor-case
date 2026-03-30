@@ -1,8 +1,8 @@
 use std::str::FromStr;
 
 use anyhow::Result;
-use rust_decimal::Decimal;
 use rusqlite::{Connection, params};
+use rust_decimal::Decimal;
 
 use crate::types::{Account, Accounts, ClientId, Disputed, TransactionId};
 
@@ -25,9 +25,8 @@ pub fn get_tx_by_id(
     conn: &Connection,
     tx_id: TransactionId,
 ) -> Result<Option<(ClientId, String, String)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT client_id, tx_type, amount FROM transactions WHERE tx_id = ?1",
-    )?;
+    let mut stmt = conn
+        .prepare_cached("SELECT client_id, tx_type, amount FROM transactions WHERE tx_id = ?1")?;
     let result = stmt.query_row(params![tx_id], |row| {
         Ok((
             row.get::<_, u32>(0)?,
@@ -77,11 +76,8 @@ pub fn get_checkpoint(conn: &Connection) -> Result<u64> {
 }
 
 pub fn get_disputes(conn: &Connection, client_id: ClientId) -> Result<Disputed> {
-    let mut stmt =
-        conn.prepare_cached("SELECT tx_id FROM disputes WHERE client_id = ?1")?;
-    let rows = stmt.query_map(params![client_id], |row| {
-        row.get::<_, u32>(0)
-    })?;
+    let mut stmt = conn.prepare_cached("SELECT tx_id FROM disputes WHERE client_id = ?1")?;
+    let rows = stmt.query_map(params![client_id], |row| row.get::<_, u32>(0))?;
     let mut set = Disputed::new();
     for row in rows {
         set.insert(row?);

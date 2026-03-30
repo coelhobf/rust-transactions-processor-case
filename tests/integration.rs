@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use tokio_util::sync::CancellationToken;
-use transactions_processor::types::Account;
 use transactions_processor::Engine;
+use transactions_processor::types::Account;
 
 fn parse_expected_accounts(path: &str) -> HashMap<u32, Account> {
     let mut reader = csv::ReaderBuilder::new()
@@ -55,10 +55,7 @@ async fn run_async_test(csv_path: &str, expected_path: &str) {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let db_path = tmp.path().join("test.db");
 
-    let engine = Engine::new(
-        csv_path.to_string(),
-        db_path.to_str().unwrap().to_string(),
-    );
+    let engine = Engine::new(csv_path.to_string(), db_path.to_str().unwrap().to_string());
     let cancel = CancellationToken::new();
     let actual = engine
         .process(cancel)

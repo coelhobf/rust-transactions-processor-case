@@ -22,8 +22,8 @@ pub(crate) fn lookup_original_amount(
     }
 
     let conn = read_conn.ok_or(EngineError::UnknownTransaction(tx_id))?;
-    let result = queries::get_tx_by_id(conn, tx_id)
-        .map_err(|_| EngineError::UnknownTransaction(tx_id))?;
+    let result =
+        queries::get_tx_by_id(conn, tx_id).map_err(|_| EngineError::UnknownTransaction(tx_id))?;
 
     match result {
         Some((stored_client_id, _tx_type, amount_str)) => {
@@ -45,9 +45,12 @@ pub(crate) fn process_actor_transaction(
     read_conn: Option<&rusqlite::Connection>,
 ) -> Result<Option<WriteCommand>, EngineError> {
     if account.locked {
-        event!(Level::WARN, client = tx.client_id, "account is locked, skipping");
-        metrics::counter!("transactions_failed_total", "reason" => "account_locked")
-            .increment(1);
+        event!(
+            Level::WARN,
+            client = tx.client_id,
+            "account is locked, skipping"
+        );
+        metrics::counter!("transactions_failed_total", "reason" => "account_locked").increment(1);
         return Err(EngineError::AccountLocked);
     }
 
@@ -56,8 +59,7 @@ pub(crate) fn process_actor_transaction(
             account.available += tx.amount;
             account.update_total();
             local_txs.insert(tx.transaction_id, tx.amount);
-            metrics::counter!("transactions_processed_total", "type" => "deposit")
-                .increment(1);
+            metrics::counter!("transactions_processed_total", "type" => "deposit").increment(1);
             Ok(Some(WriteCommand::InsertTransaction {
                 tx_id: tx.transaction_id,
                 client_id: tx.client_id,
@@ -79,8 +81,7 @@ pub(crate) fn process_actor_transaction(
             account.available -= tx.amount;
             account.update_total();
             local_txs.insert(tx.transaction_id, tx.amount);
-            metrics::counter!("transactions_processed_total", "type" => "withdrawal")
-                .increment(1);
+            metrics::counter!("transactions_processed_total", "type" => "withdrawal").increment(1);
             Ok(Some(WriteCommand::InsertTransaction {
                 tx_id: tx.transaction_id,
                 client_id: tx.client_id,

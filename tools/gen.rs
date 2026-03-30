@@ -2,11 +2,7 @@ use std::env;
 use std::io::{self, Read, Write};
 use std::process;
 
-use transactions_processor::chaos::{
-    oracle,
-    state::LifecycleConfig,
-    stream::SeededStream,
-};
+use transactions_processor::chaos::{oracle, state::LifecycleConfig, stream::SeededStream};
 
 fn main() {
     let args = parse_args();

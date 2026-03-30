@@ -38,9 +38,7 @@ pub fn random_amount(rng: &mut SmallRng) -> Decimal {
 }
 
 fn valid_withdraw_amount(rng: &mut SmallRng, available: Decimal) -> Decimal {
-    let max_units = (available * Decimal::new(10_000, 0))
-        .to_u64()
-        .unwrap_or(1);
+    let max_units = (available * Decimal::new(10_000, 0)).to_u64().unwrap_or(1);
     if max_units == 0 {
         return Decimal::ZERO;
     }
@@ -287,7 +285,10 @@ fn sample_budget(rng: &mut SmallRng, cfg: &LifecycleConfig) -> u32 {
     let z = (-2.0_f64 * u1.ln()).sqrt() * u2.cos();
     let raw = cfg.budget_mean + cfg.budget_std * z;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    { raw.round().clamp(f64::from(cfg.budget_min), f64::from(cfg.budget_max)) as u32 }
+    {
+        raw.round()
+            .clamp(f64::from(cfg.budget_min), f64::from(cfg.budget_max)) as u32
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -415,11 +416,7 @@ impl ClientPool {
     // -- transaction generation ------------------------------------------------
 
     /// Pick a random active client and generate a transaction row.
-    pub fn pick_transaction(
-        &mut self,
-        rng: &mut SmallRng,
-        tx_id: u32,
-    ) -> LogicalRow {
+    pub fn pick_transaction(&mut self, rng: &mut SmallRng, tx_id: u32) -> LogicalRow {
         let active_idx = rng.gen_range(0..self.active.len());
         let ac = &self.active[active_idx];
         let client_id = ac.client_id;
@@ -456,12 +453,7 @@ impl ClientPool {
         }
     }
 
-    fn make_valid_withdrawal(
-        &self,
-        rng: &mut SmallRng,
-        idx: usize,
-        tx_id: u32,
-    ) -> LogicalRow {
+    fn make_valid_withdrawal(&self, rng: &mut SmallRng, idx: usize, tx_id: u32) -> LogicalRow {
         let available = self.active[idx].state.available;
         if available.is_zero() {
             return self.make_deposit(rng, idx, tx_id);

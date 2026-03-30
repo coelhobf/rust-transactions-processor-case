@@ -83,8 +83,7 @@ fn parse_args() -> (String, String) {
         process::exit(1);
     });
 
-    let db_path =
-        env::var("ENGINE_DB_PATH").unwrap_or_else(|_| "engine_state.db".to_string());
+    let db_path = env::var("ENGINE_DB_PATH").unwrap_or_else(|_| "engine_state.db".to_string());
 
     (csv_path, db_path)
 }

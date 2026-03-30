@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read};
 
 use super::state::{
-    format_amount_padded, row_rng, scramble_tx_id, ClientPool, LifecycleConfig, LogicalRow,
+    ClientPool, LifecycleConfig, LogicalRow, format_amount_padded, row_rng, scramble_tx_id,
 };
 
 pub const CSV_HEADER: &[u8] = b"type,client,tx,amount\n";
@@ -139,13 +139,7 @@ impl SeededStream {
             .rev()
             .find(|s| s.row_index <= target_row)
             .map_or_else(
-                || {
-                    (
-                        0,
-                        1,
-                        ClientPool::new(self.seed, self.pool.config().clone()),
-                    )
-                },
+                || (0, 1, ClientPool::new(self.seed, self.pool.config().clone())),
                 |s| (s.row_index, s.tx_counter, s.pool.clone()),
             );
 
@@ -164,8 +158,7 @@ impl SeededStream {
         #[allow(clippy::cast_possible_truncation)]
         let expected_counter = 1u32.wrapping_add(target_row as u32);
         debug_assert_eq!(
-            self.tx_counter,
-            expected_counter,
+            self.tx_counter, expected_counter,
             "tx_counter out of sync after reset to row {target_row}"
         );
     }

@@ -1,5 +1,5 @@
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
 use anyhow::{Context, Result};
@@ -124,7 +124,11 @@ pub async fn run_dispatcher(
     }
 
     let final_offset = start_offset + csv_reader.position().byte();
-    event!(Level::INFO, final_offset, "finished reading CSV, shutting down actors");
+    event!(
+        Level::INFO,
+        final_offset,
+        "finished reading CSV, shutting down actors"
+    );
 
     for (_, sender) in actors.drain() {
         let _ = sender.send(ActorMessage::Shutdown).await;

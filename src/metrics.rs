@@ -10,7 +10,9 @@ use tracing::{Level, event};
 pub fn init_recorder() -> Snapshotter {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
-    recorder.install().expect("failed to install metrics recorder");
+    recorder
+        .install()
+        .expect("failed to install metrics recorder");
     snapshotter
 }
 

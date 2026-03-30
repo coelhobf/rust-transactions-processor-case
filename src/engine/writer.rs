@@ -31,10 +31,7 @@ fn flush_insert_batch(
     Ok(())
 }
 
-pub async fn run_writer(
-    mut db: Database,
-    mut rx: mpsc::Receiver<WriteCommand>,
-) -> Result<()> {
+pub async fn run_writer(mut db: Database, mut rx: mpsc::Receiver<WriteCommand>) -> Result<()> {
     let mut batch: Vec<PendingInsert> = Vec::with_capacity(64);
     let mut pending_actors: Vec<(Account, Disputed)> = Vec::new();
 

@@ -1,6 +1,6 @@
 use crate::types::Account;
 
-use super::state::{row_rng, scramble_tx_id, ClientPool, LifecycleConfig};
+use super::state::{ClientPool, LifecycleConfig, row_rng, scramble_tx_id};
 
 #[must_use]
 pub fn compute_expected(seed: u64, config: &LifecycleConfig) -> (Vec<Account>, u64) {
