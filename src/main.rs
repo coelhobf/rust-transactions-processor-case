@@ -29,10 +29,30 @@ async fn main() {
         transactions_processor::metrics::spawn_flush_task(snapshotter, cancel.clone());
 
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            event!(Level::WARN, "received ctrl-c, shutting down gracefully");
-            cancel_signal.cancel();
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm =
+                signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+            tokio::select! {
+                biased;
+                _ = sigterm.recv() => {
+                    event!(Level::WARN, "received SIGTERM, shutting down gracefully");
+                }
+                result = tokio::signal::ctrl_c() => {
+                    if result.is_ok() {
+                        event!(Level::WARN, "received ctrl-c, shutting down gracefully");
+                    }
+                }
+            }
         }
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                event!(Level::WARN, "received ctrl-c, shutting down gracefully");
+            }
+        }
+        cancel_signal.cancel();
     });
 
     let engine = Engine::new(csv_path.clone(), db_path);

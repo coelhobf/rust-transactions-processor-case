@@ -5,6 +5,9 @@ pub mod metrics;
 pub mod storage;
 pub mod types;
 
+#[cfg(feature = "chaos")]
+pub mod chaos;
+
 use tracing::{Level, event};
 
 use crate::types::Accounts;

@@ -18,6 +18,12 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             locked      INTEGER NOT NULL DEFAULT 0
         );
 
+        CREATE TABLE IF NOT EXISTS disputes (
+            client_id   INTEGER NOT NULL,
+            tx_id       INTEGER NOT NULL,
+            PRIMARY KEY (client_id, tx_id)
+        );
+
         CREATE TABLE IF NOT EXISTS checkpoint (
             id               INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             last_byte_offset INTEGER NOT NULL DEFAULT 0

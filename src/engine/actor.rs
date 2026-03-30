@@ -187,7 +187,10 @@ pub async fn run_actor(
     )
     .ok();
 
-    let mut disputed: HashSet<TransactionId> = HashSet::new();
+    let mut disputed: HashSet<TransactionId> = read_conn
+        .as_ref()
+        .and_then(|conn| crate::storage::queries::get_disputes(conn, client_id).ok())
+        .unwrap_or_default();
     let mut local_txs: HashMap<TransactionId, Decimal> = HashMap::new();
 
     event!(Level::DEBUG, client_id, "actor started");
@@ -209,6 +212,7 @@ pub async fn run_actor(
                 let _ = writer_tx
                     .send(WriteCommand::UpsertAccount {
                         account: account.clone(),
+                        disputed: disputed.clone(),
                     })
                     .await;
                 break;

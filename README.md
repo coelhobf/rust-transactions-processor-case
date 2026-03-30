@@ -1,10 +1,9 @@
 # Payments Engine
 
-A production-grade Rust payments engine that reads a CSV file of financial transactions,
-processes them sequentially, and outputs a snapshot of all client account balances to stdout.
-
-The engine uses an async actor model for concurrency, SQLite for durable transaction storage,
-and byte-offset checkpointing for crash-safe resumability.
+A Rust payments engine that reads a CSV file of financial transactions, processes
+them through an async actor model, and outputs final client account balances to
+stdout. The engine persists state in SQLite with byte-offset checkpointing,
+making it crash-safe and resumable after interruption.
 
 ## Building and Running
 
@@ -13,18 +12,11 @@ cargo build --release
 cargo run --release -- transactions.csv > accounts.csv
 ```
 
-### CLI Options
+The only required argument is the CSV file path (positional). The database path
+defaults to `engine_state.db` in the current directory and can be overridden via
+the `ENGINE_DB_PATH` environment variable.
 
-| Argument | Description |
-|---|---|
-| `<transactions.csv>` | Path to the input CSV file (required, positional) |
-| `--db-path <path>` | Path to the SQLite database file (default: `./engine_state.db`) |
-
-The database path can also be set via the `ENGINE_DB_PATH` environment variable.
-
-### Logging
-
-All diagnostic output goes to stderr. Control verbosity with the `RUST_LOG` environment variable:
+All diagnostic output goes to stderr. Control verbosity with `RUST_LOG`:
 
 ```bash
 RUST_LOG=debug cargo run -- transactions.csv > accounts.csv
@@ -32,147 +24,441 @@ RUST_LOG=debug cargo run -- transactions.csv > accounts.csv
 
 ## Architecture
 
-The engine uses a **per-client actor model** over Tokio with a **dedicated SQLite writer task**:
-
 ```
 CSV File
    |
    v
-[Dispatcher Task]  -- reads rows, routes by client_id
+[Dispatcher]  -- reads rows, checks cancel, routes by client_id
    |                     |
    |              [client_01 actor] --+
-   |              [client_02 actor] --+--> [SQLite Writer Task] --> SQLite DB
-   |              [client_N  actor] --+       (batched inserts)
+   |              [client_02 actor] --+--> [Writer Task] --> SQLite DB
+   |              [client_N  actor] --+     (batched inserts, atomic flush)
    |
-   +--- on complete: collect all Account states --> write CSV to stdout
+   +--- on shutdown: collect all Account states --> write CSV to stdout
 ```
 
-### Components
+### Dispatcher (`engine/dispatcher.rs`)
 
-- **Dispatcher** (`engine/dispatcher.rs`): Reads CSV rows one at a time, deserializes each
-  transaction, and routes it to the appropriate client actor via a bounded `mpsc` channel.
-  Spawns actors lazily on first message per client. Handles byte-offset tracking for
-  checkpoint resumability.
+Reads the CSV header once, then enters a loop that:
 
-- **Per-Client Actor** (`engine/actor.rs`): Each client gets a dedicated Tokio task that owns
-  the client's `Account` state and a local `HashSet` of disputed transaction IDs. Processes
-  messages in strict arrival order. Caches deposit/withdrawal amounts locally; falls back to
-  SQLite for dispute lookups on resumed transactions.
+1. Checks the `CancellationToken` **before** reading the next record.
+2. Calls `csv_reader.read_record()` to consume one row.
+3. Deserializes it into a `Transaction`.
+4. Lazily spawns a per-client actor on first encounter.
+5. Sends the transaction to the actor's bounded channel (capacity 512).
 
-- **SQLite Writer** (`engine/writer.rs`): A single task that owns the `rusqlite::Connection`
-  and receives `WriteCommand` variants over a bounded channel. Batches up to 64 transaction
-  inserts into one SQLite transaction for throughput. Flushes immediately on account upserts.
+On shutdown (cancel or EOF), the dispatcher sends `Shutdown` to every actor,
+collects all returned `Account` states, and sends `FlushAndShutdown` with the
+final byte offset to the writer.
 
-- **Storage** (`storage/`): Database setup with WAL mode, schema initialization, and typed
-  query functions. All monetary values stored as TEXT to preserve `rust_decimal::Decimal`
-  precision.
+**Why `read_record()` instead of a `for` iterator.**
+The original implementation used `for (i, result) in csv_reader.records().enumerate()`.
+In Rust, `for x in iter` desugars to calling `iter.next()` before entering the
+loop body. When the cancel check was inside the body, `.next()` had already
+consumed the record from the CSV reader, advancing its internal byte position.
+If cancel fired at that point, the loop would break without dispatching the
+record, but `csv_reader.position()` had already advanced past it. The checkpoint
+written on shutdown would skip that row, silently losing one transaction. The
+fix is to check cancel **before** calling `read_record()`, so no record is ever
+consumed without being dispatched.
 
-- **Metrics** (`metrics.rs`): Uses the `metrics` crate facade with a `DebuggingRecorder` for
-  logging-only mode. A background task logs metric snapshots every 30 seconds at INFO level.
+### Per-Client Actor (`engine/actor.rs`)
 
-## Assumptions
+Each client gets its own Tokio task that owns:
 
-1. **Dispute on withdrawals**: Withdrawals can be disputed. The same hold/release logic
-   applies. A disputed withdrawal locks the equivalent amount as "held" -- if available funds
-   dropped below the withdrawal amount since it executed, the dispute is silently ignored.
+- An `Account` struct (available, held, total, locked).
+- A `HashSet<TransactionId>` of actively disputed transaction IDs.
+- A `HashMap<TransactionId, Decimal>` of locally cached deposit/withdrawal
+  amounts (the "local_txs" cache).
 
-2. **Double-dispute**: Attempting to dispute an already-disputed transaction is silently
-   ignored.
+Messages are processed in strict arrival order. For dispute/resolve/chargeback,
+the actor first checks `local_txs` for the original transaction amount; if not
+found (because the transaction was from a previous session), it falls back to a
+read-only SQLite connection.
 
-3. **Dispute of a non-deposit/withdrawal**: Only deposits and withdrawals can be disputed.
-   Attempts to dispute a dispute/resolve/chargeback row ID are silently ignored (they are
-   never stored in the transaction history).
+On `Shutdown`, the actor sends its final `Account` and `Disputed` set to the
+writer.
 
-4. **Locked account behavior**: Once locked, an account never processes any further
-   transaction of any type, including disputes referencing transactions that pre-date the
-   chargeback.
+### Writer (`engine/writer.rs`)
 
-5. **Transaction ID uniqueness**: Globally unique -- the same `tx` ID will never appear twice
-   as a deposit or withdrawal. If it does, the duplicate is silently skipped via
-   `INSERT OR IGNORE`.
+A single Tokio task owns the write-side `rusqlite::Connection`. It batches up
+to 64 `InsertTransaction` commands into one SQLite transaction for throughput.
+Transactions use `INSERT OR IGNORE` so re-processing after a crash is idempotent.
 
-6. **Byte-offset seeking**: When resuming from a checkpoint, the CSV header row has already
-   been processed and is not re-read. The reader seeks directly to the data position.
+On `FlushAndShutdown`, the writer performs an **atomic** SQLite transaction that:
 
-7. **SQLite file location**: Defaults to `./engine_state.db` in the current working directory.
-   Can be overridden via `--db-path` CLI flag or `ENGINE_DB_PATH` environment variable.
+1. Flushes any remaining insert batch.
+2. Upserts every actor's final `Account` state.
+3. Replaces the `disputes` table entries for each client (delete + re-insert).
+4. Writes the checkpoint byte offset.
+5. Commits.
 
-## Precision
+This atomicity guarantee means that after a crash, the checkpoint, account
+balances, and dispute sets are always consistent with each other.
 
-All monetary arithmetic uses `rust_decimal::Decimal` (128-bit decimal floating point) instead
-of `f32`/`f64`. This eliminates the representation errors inherent in binary floating point
-(e.g., `0.1 + 0.2 != 0.3`) that are unacceptable in financial systems. Values support up to
-4 decimal places. In SQLite, amounts are stored as TEXT strings to preserve exact precision
+### Storage (`storage/`)
+
+SQLite is opened with `PRAGMA journal_mode=WAL` and `PRAGMA synchronous=NORMAL`
+for crash safety with good write throughput. The schema has four tables:
+
+| Table | Purpose |
+|---|---|
+| `transactions` | All deposits and withdrawals (`tx_id` PK, `INSERT OR IGNORE`) |
+| `accounts` | Latest account balances per client (`client_id` PK, upsert) |
+| `disputes` | Active dispute set per client (`client_id, tx_id` composite PK) |
+| `checkpoint` | Single row storing the last committed CSV byte offset |
+
+Monetary values are stored as TEXT to preserve `rust_decimal::Decimal` precision
 across serialization boundaries.
 
-## Metrics
+### Metrics (`metrics.rs`)
 
-The following counters are emitted via the `metrics` crate:
+Uses the `metrics` crate facade with `metrics_util::debugging::DebuggingRecorder`.
+A background task logs metric snapshots every 30 seconds at INFO level. The
+recorder is lock-free; counter increments on the hot path incur no blocking.
 
 | Counter | Labels | Description |
 |---|---|---|
-| `transactions_processed_total` | `type` | Successfully processed transactions by type |
-| `transactions_failed_total` | `reason` | Failed/skipped transactions by reason |
+| `transactions_processed_total` | `type` | Successfully processed transactions |
+| `transactions_failed_total` | `reason` | Failed/skipped transactions |
 | `disputes_opened_total` | -- | Disputes successfully opened |
-| `disputes_resolved_total` | -- | Disputes resolved in client's favour |
+| `disputes_resolved_total` | -- | Disputes resolved |
 | `chargebacks_total` | -- | Chargebacks executed |
 | `accounts_locked_total` | -- | Accounts permanently locked |
 | `accounts_created_total` | -- | New client accounts created |
 
-Metrics are logged to stderr every 30 seconds at INFO level via a background flush task using
-`metrics_util::debugging::DebuggingRecorder`. The recorder is lock-free; counter increments
-on the hot path incur no blocking overhead.
+### Signal Handling (`main.rs`)
 
-## Resumability
+On Unix, the engine installs handlers for both `SIGTERM` and `Ctrl-C` via
+`tokio::signal::unix::signal(SignalKind::terminate())` and
+`tokio::signal::ctrl_c()`. Either signal cancels the shared `CancellationToken`,
+triggering graceful shutdown: the dispatcher stops reading, actors drain their
+channels, and the writer flushes all state atomically.
 
-The engine uses **byte-offset checkpointing** for crash-safe resumability:
+On non-Unix platforms, only `Ctrl-C` is handled.
 
-1. After each actor shuts down, it sends its final account state and the CSV byte offset to
-   the writer task.
-2. The writer atomically persists the account state and checkpoint offset in a single SQLite
-   transaction. If the process crashes between these writes, the checkpoint stays stale.
-3. On restart, the engine reads the checkpoint offset from SQLite, seeks the CSV file to that
-   position, and resumes processing. Transactions before the checkpoint are already in SQLite;
-   `INSERT OR IGNORE` makes re-processing idempotent.
-4. Account state is loaded from SQLite on startup so actors begin with the correct balances
-   from previous runs.
+## Crash Recovery
 
-This design ensures that no transaction is lost or double-counted across crashes, at the cost
-of potentially re-dispatching a small tail of transactions that were dispatched but not yet
-checkpointed.
+The engine survives both graceful termination (`SIGTERM`) and abrupt kills
+(`SIGKILL`) without data loss or corruption.
+
+### Graceful shutdown (SIGTERM / Ctrl-C)
+
+1. Cancel token fires.
+2. Dispatcher stops reading (before consuming the next record).
+3. Each actor finishes processing its channel, sends `UpsertAccount` with its
+   final state and disputed set.
+4. Writer atomically flushes accounts + disputes + checkpoint in one SQLite
+   transaction.
+5. On restart, the engine seeks to the checkpoint and resumes.
+
+### Abrupt kill (SIGKILL)
+
+1. No cleanup code runs.
+2. SQLite WAL mode guarantees that committed transactions survive; uncommitted
+   writes are rolled back automatically on next open.
+3. The checkpoint may be stale (pointing before the last batch of transactions).
+4. On restart, the engine re-processes rows from the stale checkpoint.
+   `INSERT OR IGNORE` in the writer makes re-processing idempotent for the
+   transactions table. Account balances and disputes are recomputed from scratch
+   for the re-processed tail.
+
+### Dispute set persistence
+
+The `disputed` `HashSet` per actor (tracking which transactions are under active
+dispute) is persisted to the `disputes` table atomically alongside account
+balances and the checkpoint. Without this, a crash mid-dispute would lose the
+dispute state, causing the engine to either re-accept an already-disputed
+transaction or reject a resolve for a transaction it no longer knows is disputed.
+This was a bug found and fixed during chaos testing.
+
+## Assumptions and Design Decisions
+
+### Transaction semantics
+
+1. **Dispute on withdrawals**: Withdrawals can be disputed using the same
+   hold/release logic as deposits. If the client's available funds dropped below
+   the withdrawal amount since execution, the dispute is silently rejected
+   (insufficient available funds to hold).
+
+2. **Double-dispute**: Disputing an already-disputed transaction returns
+   `DuplicateDispute` and has no effect on balances.
+
+3. **Dispute of non-deposit/withdrawal**: Only deposits and withdrawals are
+   stored in the transactions table. Disputes referencing a dispute/resolve/
+   chargeback row ID will fail with `UnknownTransaction`.
+
+4. **Locked account**: Once locked via chargeback, an account rejects all
+   further transactions of any type, including disputes referencing
+   transactions that pre-date the lock. The lock is permanent.
+
+5. **Transaction ID uniqueness**: Globally unique across all clients. The same
+   `tx_id` never appears twice as a deposit or withdrawal. If it does,
+   `INSERT OR IGNORE` silently skips the duplicate in the writer, but the actor
+   has already applied the balance change in memory. This means true transaction
+   ID collisions would corrupt balances -- the system assumes the input
+   guarantees uniqueness.
+
+6. **Negative amounts**: The custom serde deserializer `decimal_non_negative`
+   rejects negative values. Rows with negative amounts fail parsing and are
+   skipped with a warning.
+
+7. **Empty amount field**: Dispute, resolve, and chargeback rows may have an
+   empty amount field. The deserializer treats empty strings as `Decimal::ZERO`.
+   The actor ignores the amount field for these transaction types and looks up
+   the original deposit/withdrawal amount instead.
+
+### Checkpointing and seeking
+
+8. **Header handling on resume**: The dispatcher always reads the CSV header
+   first (to get column names for typed deserialization), then seeks to the
+   checkpoint position if it's past the header. This means the header is never
+   part of the checkpoint offset -- it's always consumed separately.
+
+9. **Checkpoint granularity**: The checkpoint records the byte offset of the
+   first row that was NOT processed. This is precise to the row level. On
+   resume, the engine re-reads from exactly that byte, with no overlap or gap.
+
+10. **Account state on resume**: All previously persisted accounts are loaded
+    from SQLite at startup and passed to the dispatcher. When an actor spawns
+    for a client that existed in a previous run, it starts with the persisted
+    account state rather than zeroed balances.
+
+### Concurrency
+
+11. **Actor isolation**: Each client's state is fully owned by its actor. No
+    locking is needed. The dispatcher's routing (by `client_id`) guarantees that
+    transactions for the same client are processed sequentially.
+
+12. **Read-only connections**: Each actor opens its own read-only SQLite
+    connection for dispute lookups (to find the original amount of a transaction
+    from a prior session). This avoids contention with the writer's
+    write-connection. SQLite WAL mode allows concurrent readers and a single
+    writer.
+
+13. **Channel backpressure**: Actor channels have a capacity of 512 messages.
+    The writer channel has a capacity of 1024. If an actor is slow to process,
+    the dispatcher blocks on `sender.send().await`, naturally throttling the
+    read rate.
+
+### Precision
+
+14. **Decimal arithmetic**: All monetary values use `rust_decimal::Decimal`
+    (128-bit decimal floating point). This eliminates IEEE 754 binary float
+    representation errors (`0.1 + 0.2 != 0.3`) that are unacceptable in
+    financial systems. Output values preserve up to 4 decimal places.
 
 ## Testing
 
 ```bash
-cargo test
+cargo test                                              # unit + integration
+cargo run --features chaos --bin chaos --release -- \
+  --seed 42 --rows 1000000                              # chaos test
 ```
 
-### Test Structure
+### Unit tests (`src/lib_tests.rs`)
 
-- **Unit tests** (`src/libs_tests.rs`, 31 tests): Cover all transaction types, edge cases
-  (insufficient funds, locked accounts, double disputes, wrong client), CSV parsing/writing,
-  and the `decimal_non_negative` deserializer.
+31 tests covering: CSV empty/negative amount deserialization, `Account`
+construction, `write_accounts` CSV output, `lookup_original_amount` with local
+cache and DB fallback, all `process_actor_transaction` paths (deposit,
+withdrawal, insufficient funds, dispute, resolve, chargeback, locked account,
+double dispute, unknown transaction, client mismatch), storage CRUD
+(insert/get transaction, upsert account, checkpoint, disputes), and
+`Engine::new`.
 
-- **Sync integration tests** (5 tests): End-to-end tests using fixture CSV files against the
-  synchronous `process_csv` path.
+### Integration tests (`tests/integration.rs`)
 
-- **Async integration tests** (8 tests): End-to-end tests against the async actor-based
-  engine, including:
-  - All 5 fixture-based test cases mirrored from sync tests
-  - `basic.csv`: deposit + withdrawal with insufficient funds
-  - `dispute_lifecycle.csv`: dispute/resolve + dispute/chargeback lifecycle
-  - Checkpoint resume: verifies that running the engine twice produces identical results
+8 async tests running the full engine against fixture CSV files:
 
-### Test Fixtures
-
-Located in `tests/fixtures/`:
-
-| File | Tests |
+| Fixture pair | Scenario |
 |---|---|
-| `transactions_1.csv` / `accounts_1.csv` | Basic deposits and withdrawals |
-| `transactions_2.csv` / `accounts_2.csv` | Dispute then resolve |
-| `transactions_3.csv` / `accounts_3.csv` | Dispute then chargeback |
-| `transactions_4.csv` / `accounts_4.csv` | Error cases (bad types, wrong client disputes) |
-| `transactions_5.csv` / `accounts_5.csv` | Locked account rejects subsequent transactions |
+| `transactions_1` / `accounts_1` | Basic deposits and withdrawals |
+| `transactions_2` / `accounts_2` | Dispute then resolve |
+| `transactions_3` / `accounts_3` | Dispute then chargeback |
+| `transactions_4` / `accounts_4` | Error cases (bad types, wrong client) |
+| `transactions_5` / `accounts_5` | Locked account rejects further txs |
 | `basic.csv` | Deposit + failed withdrawal (insufficient funds) |
 | `dispute_lifecycle.csv` | Full dispute/resolve and dispute/chargeback lifecycle |
+| `checkpoint_resume` | Two full runs on the same DB produce identical output |
+
+### Chaos test harness (`tools/chaos.rs`)
+
+A subprocess-level test that kills the engine at random points and verifies
+correctness against a deterministic oracle. Requires `--features chaos`.
+
+```bash
+cargo run --features chaos --bin chaos --release -- \
+  --seed 42 --rows 1000000 --kills 10
+```
+
+**Phase A -- Independent kill+verify**: Cleans the DB, spawns the engine, kills
+it after a random delay, then resumes to completion and verifies all 1000
+accounts match the oracle. Repeats until minimums are met: at least 2 early
+kills (1-50ms), 2 mid kills (500ms-2s), 1 late kill (3-10s), 2 SIGTERMs,
+and 2 SIGKILLs.
+
+**Phase B -- Multi-kill accumulative**: Starts with a clean DB, kills the engine
+`--kills` times without resetting, accumulating state across multiple crash/resume
+cycles. After all kills, runs to completion and verifies. This tests that
+compounding state from many partial sessions stays consistent.
+
+**Phase C -- Idempotency**: Clean run, then clears all DB tables (transactions,
+accounts, disputes) and resets the checkpoint to 0. Runs the engine again on the
+same CSV. Compares the two outputs and asserts they are identical, verifying
+deterministic behavior.
+
+**Coverage check**: After all phases, prints the edge case coverage report from
+the generator. The test fails if any of the 10 edge case categories has 0 fires.
+
+## Generator and Oracle (`src/chaos/`, `tools/gen.rs`)
+
+The chaos system uses a deterministic generator and oracle that share the same
+state machine, making the oracle correct-by-construction.
+
+### Deterministic stream (`SeededStream`)
+
+Implements `std::io::Read`. Uses `rand::rngs::SmallRng` (xoshiro256++, `rand`
+0.8) seeded from the master seed. Each row derives its own sub-RNG via the
+Knuth multiplicative hash:
+
+```rust
+fn row_rng(master_seed: u64, row_index: u64) -> SmallRng {
+    let s = master_seed
+        .wrapping_add(row_index.wrapping_mul(6_364_136_223_846_793_005))
+        .wrapping_add(1_442_695_040_888_963_407);
+    SmallRng::seed_from_u64(s)
+}
+```
+
+This makes row N independently reproducible without replaying rows 0..N-1.
+Client state is sequential (a withdrawal depends on prior deposits), so
+`reset_to_row` replays state from the nearest snapshot.
+
+### Fixed-width rows
+
+Every data row is exactly 44 bytes, enabling O(1) seek:
+
+```
+{type:<10},{client:05},{tx:010},{amount:015.4}\n
+```
+
+`ROW_SIZE = 44`, `HEADER_LEN = 22` (`"type,client,tx,amount\n"`).
+Row index from byte offset: `(offset - HEADER_LEN) / ROW_SIZE`.
+
+This is critical because the engine's checkpoint stores a byte offset, not a
+row index. Without fixed-width rows, mapping a byte offset to a row would
+require an index or linear scan.
+
+### State snapshots
+
+`ClientPool` state is snapshotted every 100,000 rows. On `reset_to_row(n)`,
+the stream finds the nearest snapshot at or before row `n` and replays only the
+remaining rows, capping worst-case replay to 100k rows regardless of file size.
+
+### Edge case coverage
+
+The generator uses weighted transaction selection (50% deposit, 49% valid
+withdrawal, 1% edge case) and forces uncovered edge cases to fire before
+allowing random selection:
+
+| Edge case | What it tests |
+|---|---|
+| `OverdraftWithdraw` | Withdrawal exceeding available balance |
+| `DisputeDeposit` | Dispute on a valid deposit |
+| `ResolveDispute` | Resolve an active dispute |
+| `ChargebackDispute` | Chargeback on an active dispute (locks account) |
+| `DisputeNonexistent` | Dispute referencing a tx_id that never existed |
+| `DisputeAlreadyDisputed` | Duplicate dispute on same transaction |
+| `ResolveNonDisputed` | Resolve on a transaction not under dispute |
+| `ChargebackNonDisputed` | Chargeback on a transaction not under dispute |
+| `TxOnLockedAccount` | Any transaction on a locked account |
+| `DisputeWithdrawal` | Dispute on a withdrawal |
+
+The `CoverageTracker` records which cases have fired. The chaos harness fails
+if any case has 0 fires at the end of a run.
+
+### Oracle
+
+`oracle::run_oracle(seed, n_rows)` creates a `ClientPool` from the seed,
+replays the same PRNG-derived transactions that the stream would generate, and
+applies them through `apply_transaction` -- the same function the stream uses.
+The oracle and the stream see identical inputs in identical order, so they
+produce identical outputs by construction.
+
+### `BTreeSet` / `BTreeMap` for determinism
+
+The oracle's `ClientState` uses `BTreeSet<u32>` for the disputed set and
+`BTreeMap<u32, Decimal>` for transaction amounts, not `HashSet`/`HashMap`.
+This is because functions like `first_disputed()` and
+`first_undisputed_deposit()` rely on iteration order to select which
+transaction to use for edge cases. `HashMap`/`HashSet` have randomized
+iteration order (different hash seeds per process), which caused the oracle
+and engine to diverge when they ran in separate processes. `BTreeSet`/`BTreeMap`
+guarantee sorted, deterministic iteration.
+
+### Gen tool
+
+```bash
+# Generate CSV to stdout
+cargo run --features chaos --bin gen -- --seed 42 --rows 1000000 > test.csv
+
+# Generate expected oracle output
+cargo run --features chaos --bin gen -- --seed 42 --rows 1000000 --oracle > expected.csv
+
+# Show edge case coverage
+cargo run --features chaos --bin gen -- --seed 42 --rows 1000000 --coverage
+```
+
+## Bugs Found During Chaos Testing
+
+The chaos harness found three bugs that would not have been caught by
+conventional testing:
+
+1. **Dispatcher cancel race (row loss)**: The `for` loop iterator called
+   `.next()` before the cancel check, consuming a CSV record that was then
+   dropped on break. The checkpoint advanced past the dropped row, permanently
+   losing one transaction per graceful shutdown. Fixed by switching to an
+   explicit `loop` with `read_record()`, checking cancel before reading.
+
+2. **Non-persisted dispute set**: The actor's in-memory `HashSet<TransactionId>`
+   of active disputes was not saved to the database. After a crash and restart,
+   the dispute set was empty, causing previously disputed transactions to be
+   re-disputable and resolves/chargebacks for active disputes to fail. Fixed by
+   adding a `disputes` table and persisting it atomically with accounts and the
+   checkpoint.
+
+3. **Non-deterministic oracle iteration**: `HashSet`/`HashMap` in the oracle's
+   `ClientState` caused different iteration orders across processes, making the
+   oracle and engine disagree on which transaction to select for edge cases like
+   "resolve the first disputed transaction". Fixed by switching to `BTreeSet`/
+   `BTreeMap`.
+
+## Project Structure
+
+```
+src/
+  main.rs                 -- CLI entry point, signal handling, metrics init
+  lib.rs                  -- Crate root, write_accounts, module declarations
+  types.rs                -- Transaction, Account, WriteCommand, EngineError
+  metrics.rs              -- DebuggingRecorder, 30s flush task
+  engine/
+    mod.rs                -- Engine struct, process() orchestration
+    dispatcher.rs         -- CSV reading, actor routing, checkpoint tracking
+    actor.rs              -- Per-client state machine, dispute logic
+    writer.rs             -- Batched SQLite writes, atomic flush
+  storage/
+    mod.rs                -- Database open with WAL pragmas
+    schema.rs             -- DDL (transactions, accounts, disputes, checkpoint)
+    queries.rs            -- Typed query functions
+  chaos/                  -- Feature-gated behind "chaos"
+    mod.rs
+    state.rs              -- ClientPool, CoverageTracker, edge case generation
+    stream.rs             -- SeededStream (impl Read), fixed-width rows
+    oracle.rs             -- Deterministic reference implementation
+tools/
+  gen.rs                  -- CSV generator / oracle CLI binary
+  chaos.rs                -- Subprocess chaos harness binary
+tests/
+  integration.rs          -- Async integration tests
+  fixtures/               -- CSV input/expected output pairs
+```

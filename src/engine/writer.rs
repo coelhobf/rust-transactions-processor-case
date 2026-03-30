@@ -3,7 +3,7 @@ use rusqlite::params;
 use tokio::sync::mpsc;
 
 use crate::storage::{Database, queries};
-use crate::types::{ClientId, TransactionId, WriteCommand};
+use crate::types::{Account, ClientId, Disputed, TransactionId, WriteCommand};
 
 struct PendingInsert {
     tx_id: TransactionId,
@@ -36,6 +36,7 @@ pub async fn run_writer(
     mut rx: mpsc::Receiver<WriteCommand>,
 ) -> Result<()> {
     let mut batch: Vec<PendingInsert> = Vec::with_capacity(64);
+    let mut pending_actors: Vec<(Account, Disputed)> = Vec::new();
 
     while let Some(cmd) = rx.recv().await {
         match cmd {
@@ -55,13 +56,29 @@ pub async fn run_writer(
                     flush_insert_batch(&mut db.conn, &mut batch)?;
                 }
             }
-            WriteCommand::UpsertAccount { account } => {
-                flush_insert_batch(&mut db.conn, &mut batch)?;
-                queries::upsert_account(&db.conn, &account)?;
+            WriteCommand::UpsertAccount { account, disputed } => {
+                pending_actors.push((account, disputed));
             }
             WriteCommand::FlushAndShutdown { byte_offset } => {
                 flush_insert_batch(&mut db.conn, &mut batch)?;
-                queries::write_checkpoint(&db.conn, byte_offset)?;
+
+                let tx = db.conn.transaction()?;
+                for (account, disputed) in &pending_actors {
+                    queries::upsert_account(&tx, account)?;
+                    tx.execute(
+                        "DELETE FROM disputes WHERE client_id = ?1",
+                        params![u32::from(account.client)],
+                    )?;
+                    for &tx_id in disputed {
+                        tx.execute(
+                            "INSERT INTO disputes (client_id, tx_id) VALUES (?1, ?2)",
+                            params![u32::from(account.client), tx_id],
+                        )?;
+                    }
+                }
+                queries::write_checkpoint(&tx, byte_offset)?;
+                tx.commit()?;
+
                 break;
             }
         }

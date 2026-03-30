@@ -4,7 +4,7 @@ use anyhow::Result;
 use rust_decimal::Decimal;
 use rusqlite::{Connection, params};
 
-use crate::types::{Account, Accounts, ClientId, TransactionId};
+use crate::types::{Account, Accounts, ClientId, Disputed, TransactionId};
 
 pub fn insert_tx(
     conn: &Connection,
@@ -74,6 +74,19 @@ pub fn get_checkpoint(conn: &Connection) -> Result<u64> {
         )
         .unwrap_or(0);
     Ok(offset.cast_unsigned())
+}
+
+pub fn get_disputes(conn: &Connection, client_id: ClientId) -> Result<Disputed> {
+    let mut stmt =
+        conn.prepare_cached("SELECT tx_id FROM disputes WHERE client_id = ?1")?;
+    let rows = stmt.query_map(params![u32::from(client_id)], |row| {
+        row.get::<_, u32>(0)
+    })?;
+    let mut set = Disputed::new();
+    for row in rows {
+        set.insert(row?);
+    }
+    Ok(set)
 }
 
 pub fn get_all_accounts(conn: &Connection) -> Result<Accounts> {

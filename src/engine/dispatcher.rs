@@ -58,21 +58,25 @@ pub async fn run_dispatcher(
     let mut actor_handles: Vec<JoinHandle<Account>> = Vec::new();
     let mut existing_accounts = existing_accounts;
 
-    for (i, result) in csv_reader.records().enumerate() {
+    let mut record = csv::StringRecord::new();
+    let mut i = 0usize;
+    loop {
         if cancel.is_cancelled() {
             event!(Level::WARN, "dispatcher cancelled, stopping CSV read");
             break;
         }
 
-        let record = match result {
-            Ok(r) => r,
+        match csv_reader.read_record(&mut record) {
+            Ok(true) => {}
+            Ok(false) => break,
             Err(e) => {
                 event!(Level::WARN, row = i + 1, %e, "skipping invalid CSV row");
                 metrics::counter!("transactions_failed_total", "reason" => "parse_error")
                     .increment(1);
+                i += 1;
                 continue;
             }
-        };
+        }
 
         let tx: Transaction = match record.deserialize(Some(&headers)) {
             Ok(t) => t,
@@ -80,6 +84,7 @@ pub async fn run_dispatcher(
                 event!(Level::WARN, row = i + 1, %e, "skipping invalid transaction row");
                 metrics::counter!("transactions_failed_total", "reason" => "parse_error")
                     .increment(1);
+                i += 1;
                 continue;
             }
         };
@@ -114,6 +119,8 @@ pub async fn run_dispatcher(
         if let Err(e) = sender.send(ActorMessage::ProcessTransaction(tx)).await {
             event!(Level::ERROR, %e, "failed to send transaction to actor");
         }
+
+        i += 1;
     }
 
     let final_offset = start_offset + csv_reader.position().byte();

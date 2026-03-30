@@ -15,7 +15,7 @@ fn decimal_non_negative<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::E
     Ok(value)
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TransactionType {
     Deposit,
@@ -69,7 +69,7 @@ impl Transaction {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Account {
     pub client: u16,
     pub available: Decimal,
@@ -124,6 +124,7 @@ pub enum WriteCommand {
     },
     UpsertAccount {
         account: Account,
+        disputed: Disputed,
     },
     FlushAndShutdown {
         byte_offset: u64,
